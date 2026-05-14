@@ -1,0 +1,301 @@
+function doGet() {
+  initialSetup(); 
+  return HtmlService.createTemplateFromFile('index')
+    .evaluate()
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setTitle('NANGSYTECH Smart Check-in');
+}
+
+// 1. Setup ฐานข้อมูล
+function initialSetup() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheets = [
+    { name: 'Students', headers: ['รหัสประจำตัว', 'ชื่อ-นามสกุล', 'ชั้นเรียน', 'เลขที่', 'สถานะ'] },
+    { name: 'Classes', headers: ['ชื่อห้องเรียน', 'ระดับชั้น', 'ครูประจำชั้น'] },
+    { name: 'Activities', headers: ['ชื่อกิจกรรม', 'วันที่สร้าง', 'สำหรับห้อง'] }, // เพิ่มคอลัมน์ห้อง
+    { name: 'Logs', headers: ['วัน-เวลา', 'กิจกรรม', 'รหัสประจำตัว', 'ชื่อ-นามสกุล', 'ชั้นเรียน', 'สถานะ'] },
+    { name: 'Admins', headers: ['Username', 'Password', 'Name'] }
+  ];
+
+  sheets.forEach(conf => {
+    let sheet = ss.getSheetByName(conf.name);
+    if (!sheet) {
+      sheet = ss.insertSheet(conf.name);
+      sheet.appendRow(conf.headers);
+      sheet.getRange(1, 1, 1, conf.headers.length).setFontWeight("bold").setBackground("#e9ecef");
+      sheet.setFrozenRows(1);
+      if(conf.name === 'Admins') sheet.appendRow(['admin', '1234', 'Admin']);
+    }
+  });
+}
+
+function checkLogin(user, pass) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Admins');
+  const data = sheet.getDataRange().getValues();
+  for(let i=1; i<data.length; i++){
+    if(String(data[i][0]) === String(user) && String(data[i][1]) === String(pass)) return { status: 'success', name: data[i][2] };
+  }
+  return { status: 'fail' };
+}
+
+// --- CLASS MANAGEMENT ---
+function getClasses() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Classes');
+  const data = sheet.getDataRange().getValues();
+  data.shift();
+  return data.filter(r => r[0] !== "").map(r => r[0]); 
+}
+
+function addClass(className) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Classes');
+  const data = sheet.getDataRange().getValues();
+  for(let i=1; i<data.length; i++) { if(data[i][0] == className) return "Duplicate"; }
+  sheet.appendRow([className, '', '']);
+  return "Success";
+}
+
+function deleteClass(className) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  // 1. ลบชื่อห้อง
+  const cSheet = ss.getSheetByName('Classes');
+  const cData = cSheet.getDataRange().getValues();
+  for (let i = cData.length - 1; i >= 1; i--) {
+    if (cData[i][0] == className) cSheet.deleteRow(i + 1);
+  }
+  
+  // 2. ลบนักเรียน
+  const sSheet = ss.getSheetByName('Students');
+  const sData = sSheet.getDataRange().getValues();
+  for (let i = sData.length - 1; i >= 1; i--) {
+    if (sData[i][2] == className) sSheet.deleteRow(i + 1);
+  }
+
+  // 3. ลบกิจกรรม
+  const aSheet = ss.getSheetByName('Activities');
+  const aData = aSheet.getDataRange().getValues();
+  for (let i = aData.length - 1; i >= 1; i--) {
+    if (aData[i][2] == className) aSheet.deleteRow(i + 1);
+  }
+
+  const lSheet = ss.getSheetByName('Logs');
+  const lData = lSheet.getDataRange().getValues();
+  for (let i = lData.length - 1; i >= 1; i--) {
+    // เช็คคอลัมน์ E (index 4) คือชื่อห้อง
+    if (String(lData[i][4]) === String(className)) lSheet.deleteRow(i + 1);
+  }
+  
+  return "Deleted";
+}
+
+// --- STUDENT MANAGEMENT ---
+function getStudentsByClass(className) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Students');
+  const data = sheet.getDataRange().getValues();
+  data.shift();
+  if(className === 'ALL') return data.filter(r => r[0] !== "").map(r => ({ id: r[0], name: r[1], class: r[2], number: r[3] }));
+  return data.filter(r => r[2] === className).map(r => ({ id: r[0], name: r[1], class: r[2], number: r[3] }));
+}
+
+function getAllStudents() { 
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Students');
+  const data = sheet.getDataRange().getValues();
+  data.shift();
+  return data.filter(r => r[0] !== "").map(r => ({ id: r[0], name: r[1], class: r[2], number: r[3] }));
+}
+
+function saveStudentBatch(students, className) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Students');
+  const data = sheet.getDataRange().getValues();
+  let idMap = {};
+  for(let i=1; i<data.length; i++) { idMap[String(data[i][0])] = i + 1; }
+  students.forEach(s => {
+    if(idMap[String(s.id)]) {
+      // กรณีแก้ไขข้อมูลเดิม (ไม่ต้องแก้ ID)
+      let row = idMap[String(s.id)];
+      sheet.getRange(row, 2).setValue(s.name);
+      sheet.getRange(row, 3).setValue(className);
+      sheet.getRange(row, 4).setValue(s.number);
+    } else {
+      // กรณีเพิ่มนักเรียนใหม่ -> แก้บรรทัดนี้ครับ
+      // เติม "'" (single quote) ไว้หน้า s.id เพื่อบังคับเป็น Text
+      sheet.appendRow(["'" + s.id, s.name, className, s.number, 'ปกติ']); 
+    }
+  });
+  return "Saved";
+}
+
+function deleteStudent(id) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+
+  // 1. ลบข้อมูลนักเรียนจาก Sheet Students
+  const sheet = ss.getSheetByName('Students');
+  const data = sheet.getDataRange().getValues();
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (String(data[i][0]) === String(id)) {
+      sheet.deleteRow(i + 1);
+      break; // เจอนักเรียนแล้วลบ และออกจาก loop นี้
+    }
+  }
+
+  // 2. ลบประวัติกิจกรรม (Logs) ของนักเรียนคนนี้ทิ้งทั้งหมด -- เพิ่มส่วนนี้
+  const logSheet = ss.getSheetByName('Logs');
+  const logData = logSheet.getDataRange().getValues();
+  for (let i = logData.length - 1; i >= 1; i--) {
+    // เช็คคอลัมน์ C (index 2) คือ รหัสนักเรียน
+    if (String(logData[i][2]) === String(id)) {
+      logSheet.deleteRow(i + 1);
+    }
+  }
+
+  return "Deleted";
+}
+
+// --- ACTIVITIES (Updated for Room Specific) ---
+function getActivities(targetClass) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Activities');
+  const data = sheet.getDataRange().getValues();
+  data.shift();
+  // กรองเฉพาะกิจกรรมของห้องนี้
+  return data.filter(r => r[0] !== "" && r[2] === targetClass).map(r => r[0]).reverse();
+}
+
+function addActivity(name, targetClass) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const sheet = ss.getSheetByName('Activities');
+  sheet.appendRow([name, new Date(), targetClass]);
+  return "Success";
+}
+
+function deleteActivity(name, targetClass) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  // 1. ลบชื่อกิจกรรมออกจาก Sheet Activities
+  const sheet = ss.getSheetByName('Activities');
+  const data = sheet.getDataRange().getValues();
+  let found = false;
+  
+  for (let i = data.length - 1; i >= 1; i--) {
+    if (data[i][0] == name && data[i][2] == targetClass) { 
+      sheet.deleteRow(i + 1); 
+      found = true;
+      break; // เจอกิจกรรมแล้วลบเลย
+    }
+  }
+
+  if (!found) return "Not Found"; // ถ้าหาไม่เจอให้จบการทำงาน
+
+  // 2. ลบประวัติ (Logs) ที่เกี่ยวข้องกับ กิจกรรมนั้น + ห้องนั้น -- เพิ่มส่วนนี้
+  const logSheet = ss.getSheetByName('Logs');
+  const logData = logSheet.getDataRange().getValues();
+  
+  for (let i = logData.length - 1; i >= 1; i--) {
+    // เช็ค คอลัมน์ B (index 1) = ชื่อกิจกรรม  AND  คอลัมน์ E (index 4) = ชื่อห้อง
+    if (String(logData[i][1]) === String(name) && String(logData[i][4]) === String(targetClass)) {
+      logSheet.deleteRow(i + 1);
+    }
+  }
+  
+  return "Deleted";
+}
+
+// --- SCAN ---
+function processScan(id, activity) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const timestamp = new Date();
+  
+  const studentSheet = ss.getSheetByName('Students');
+  const sData = studentSheet.getDataRange().getValues();
+  let student = null;
+  const targetId = String(id).trim();
+
+  for(let i=1; i<sData.length; i++){
+    if(String(sData[i][0]).trim() === targetId){
+      student = { id: sData[i][0], name: sData[i][1], class: sData[i][2] };
+      break;
+    }
+  }
+  
+  if(!student) return { status: 'not_found' };
+
+  // Check Duplicate
+  const logSheet = ss.getSheetByName('Logs');
+  const lData = logSheet.getDataRange().getValues();
+  for(let i=1; i<lData.length; i++){
+    if(String(lData[i][1]) === String(activity) && String(lData[i][2]) === targetId) {
+       return { status: 'duplicate', student: student };
+    }
+  }
+
+logSheet.appendRow([timestamp, activity, "'" + student.id, student.name, student.class, 'เข้าแล้ว']);
+
+  // Stats
+  let currentCount = 1;
+  for(let i=1; i<lData.length; i++){
+    if(String(lData[i][1]) === String(activity) && String(lData[i][4]) === String(student.class)) currentCount++;
+  }
+  let totalInClass = 0;
+  for(let i=1; i<sData.length; i++){
+    if(String(sData[i][2]) === String(student.class)) totalInClass++;
+  }
+
+  return { status: 'success', student: student, stats: { current: currentCount, total: totalInClass } };
+}
+
+// --- REPORT (Updated Date Format) ---
+function getReportData(type, filterValue, targetClass) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const logSheet = ss.getSheetByName('Logs');
+  const studentSheet = ss.getSheetByName('Students');
+  const logs = logSheet.getDataRange().getValues(); logs.shift();
+  const students = studentSheet.getDataRange().getValues(); students.shift();
+
+  if (type === 'activity') {
+    const presentIds = new Set();
+    const presentList = [];
+    logs.forEach(row => {
+      // row[1]=Activity, row[2]=ID, row[4]=Class
+      if (row[1] === filterValue && row[4] === targetClass) {
+        presentIds.add(String(row[2]));
+        // ** จุดนี้แหละที่มักจะผิด ผมเขียนให้ถูกต้องแล้วครับ **
+        presentList.push({ 
+          time: Utilities.formatDate(new Date(row[0]), "GMT+7", "dd/MM/yyyy HH:mm"), 
+          id: row[2], 
+          name: row[3], 
+          class: row[4] 
+        });
+      }
+    });
+
+    const absentList = [];
+    students.forEach(s => {
+      if (s[2] === targetClass && s[0] !== "" && !presentIds.has(String(s[0]))) {
+        absentList.push({ id: s[0], name: s[1], class: s[2], number: s[3] });
+      }
+    });
+    
+    presentList.sort((a,b) => a.name.localeCompare(b.name));
+    absentList.sort((a,b) => (a.number||999) - (b.number||999));
+    
+    return { type: 'activity', present: presentList, absent: absentList };
+
+  } else {
+    const history = [];
+    logs.forEach(row => {
+      if (String(row[2]) === String(filterValue)) {
+         history.push({ 
+           date: Utilities.formatDate(new Date(row[0]), "GMT+7", "dd/MM/yyyy HH:mm"), 
+           activity: row[1] 
+         });
+      }
+    });
+    return { type: 'student', history: history.reverse() };
+  }
+}
